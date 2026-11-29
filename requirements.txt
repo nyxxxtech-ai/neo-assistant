@@ -1,0 +1,9 @@
+# AI Interview Assistant — Dependencies
+# Core stack is shared with Genesis — if Genesis runs, this runs.
+
+faster-whisper
+pymumble_py3
+numpy
+pyyaml
+# piper-tts and sounddevice already installed via Genesis
+# genesis_llm.py and friday_tts.py loaded from ~/assistant/

@@ -1,0 +1,499 @@
+"""
+interview_assistant.py
+========================
+AI Interview Assistant — Genesis Audio Stack
+- Audio: pymumble (Mumla on Android, same as Genesis)
+- STT:   faster-whisper distil-medium.en, cuda float16
+- TTS:   FridayTTS (piper, same voice model as Nyx)
+- LLM:   genesis_llm.llm_call (adopts existing llama-server)
+- No wake word — assistant leads, candidate follows
+- No exchange limit — runs until candidate says goodbye/done/exit
+"""
+
+import json
+import os
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+from datetime import datetime
+
+import numpy as np
+import pymumble_py3
+import yaml
+from faster_whisper import WhisperModel
+
+# Genesis LLM client — adopts whatever server is already running
+sys.path.insert(0, os.path.expanduser("~/assistant"))
+from genesis_llm import start_model, llm_call
+from friday_tts import FridayTTS
+
+SENT_END = re.compile(r"(?<=[.!?])\s+")
+
+
+class InterviewAssistant:
+    def __init__(self, config_path: str = "config.yaml"):
+        self._load_config(config_path)
+        self._init_state()
+        self._setup_signal_handler()
+        self._init_audio()
+        self._init_stt()
+        self._init_tts()
+        self._init_llm()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # INIT
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _load_config(self, path: str):
+        config_dir = os.path.dirname(os.path.abspath(path))
+        with open(path) as f:
+            raw = yaml.safe_load(f)
+
+        self.assistant_name = raw.get("A", {}).get("name", "Nova")
+        self.persona        = raw.get("A", {}).get("persona", "You are a professional interview coach.")
+        self.llm_cfg        = raw.get("llm", {})
+        self.audio_cfg      = raw.get("audio", {})
+        self.tts_cfg        = raw.get("tts", {})
+        self.perf_cfg       = raw.get("performance", {})
+
+        # Transcript dir — relative to config location
+        td = self.perf_cfg.get("transcripts_dir", "data/transcripts")
+        self.transcripts_dir = td if os.path.isabs(td) else os.path.join(config_dir, td)
+
+    def _init_state(self):
+        self.transcript   = []
+        self.history      = []
+        self.session_id   = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.job_role     = "general"
+        self.exchange_num = 0
+        self.perf         = {"tts": [], "stt": [], "llm": []}
+
+        # Mumble audio
+        self.audio_q          = queue.Queue()
+        self.assistant_speaking_until = [0.0]
+        self.listening        = [False]
+        self.listen_until     = [0.0]
+
+    def _setup_signal_handler(self):
+        def on_interrupt(sig, frame):
+            print(f"\n[{self.assistant_name}] Interrupted — saving transcript...")
+            self._save_transcript()
+            self._print_perf()
+            sys.exit(0)
+        signal.signal(signal.SIGINT, on_interrupt)
+
+    def _init_audio(self):
+        """Connect to Mumble server (same pattern as Genesis)."""
+        cfg = self.audio_cfg
+        host    = cfg.get("mumble_host",    "127.0.0.1")
+        port    = cfg.get("mumble_port",    64738)
+        user    = cfg.get("mumble_user",    "Interview_Bot")
+        channel = cfg.get("mumble_channel", "Root")
+
+        print(f"Connecting to Mumble at {host}:{port} as {user}...")
+        self.mumble = pymumble_py3.Mumble(host, user=user, port=port, reconnect=True)
+        self.mumble.callbacks.set_callback(
+            pymumble_py3.constants.PYMUMBLE_CLBK_SOUNDRECEIVED,
+            self._sound_received
+        )
+        self.mumble.set_receive_sound(True)
+        self.mumble.start()
+        self.mumble.is_ready()
+
+        # Join channel
+        try:
+            ch = self.mumble.channels.find_by_name(channel)
+            self.mumble.users.myself.move_in(ch.get("channel_id", 0))
+        except Exception:
+            pass
+
+        print(f"[audio] Mumble connected — channel: {channel}")
+
+    def _init_stt(self):
+        cfg = self.audio_cfg
+        model_name   = cfg.get("whisper_model",   "distil-medium.en")
+        device       = cfg.get("whisper_device",  "cuda")
+        compute_type = cfg.get("whisper_compute", "float16")
+
+        print(f"Loading Whisper ({model_name})...")
+        try:
+            self.whisper = WhisperModel(model_name, device=device, compute_type=compute_type)
+            print(f"[stt] Whisper ready ({device.upper()})")
+        except Exception as e:
+            print(f"[stt] CUDA failed ({e}), falling back to CPU...")
+            self.whisper = WhisperModel(model_name, device="cpu", compute_type="int8")
+            print("[stt] Whisper ready (CPU fallback)")
+
+        self.stt_cfg = cfg
+
+    def _init_tts(self):
+        print(f"Loading {self.assistant_name} voice model...")
+        voice_path = os.path.expanduser(
+            self.tts_cfg.get("voice_model",
+                             "~/assistant/models/tts/en_US-lessac-medium.onnx")
+        )
+        self.tts = FridayTTS(voice_path, self.mumble)
+        print(f"[tts] {self.assistant_name} voice ready")
+
+    def _init_llm(self):
+        model_key = self.llm_cfg.get("model_key", "9B")
+        print(f"Starting LLM server ({model_key})...")
+        start_model(model_key)
+        self._current_model = model_key
+        print(f"[llm] Server ready ({model_key})")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # AUDIO CALLBACKS (same pattern as Genesis)
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _sound_received(self, user, chunk_data):
+        # Ignore bot's own TTS audio
+        if user.get("name", "") in ["Interview_Bot", self.assistant_name]:
+            return
+        # Gate: don't record while assistant is speaking
+        if time.time() < self.assistant_speaking_until[0]:
+            return
+        if not self.listening[0]:
+            return
+        if time.time() > self.listen_until[0]:
+            self.listening[0] = False
+            return
+        self.audio_q.put(chunk_data.pcm)  # raw 48kHz
+
+    def _block_mic(self, seconds: float):
+        self.assistant_speaking_until[0] = time.time() + seconds + 0.3
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STT — record + transcribe (same downsampling as Genesis: 48kHz → 16kHz)
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _record(self) -> np.ndarray:
+        """Collect audio from Mumble queue with VAD silence detection."""
+        cfg             = self.stt_cfg
+        sil_threshold   = cfg.get("silence_threshold",   0.003)
+        sil_duration    = cfg.get("silence_duration",    1.5)
+        max_duration    = cfg.get("max_duration",        30)
+        speech_timeout  = cfg.get("speech_start_timeout", 10)
+
+        # Clear stale audio
+        while not self.audio_q.empty():
+            try: self.audio_q.get_nowait()
+            except Exception: break
+
+        # Open listen window
+        self.listening[0]   = True
+        self.listen_until[0] = time.time() + max_duration
+
+        chunks      = []
+        has_speech  = False
+        sil_count   = 0
+        nospeech_ct = 0
+        start       = time.time()
+
+        # ~20ms per chunk at 48kHz/960 samples
+        chunk_dur    = 0.02
+        sil_needed   = int(sil_duration    / chunk_dur)
+        nospeech_max = int(speech_timeout  / chunk_dur)
+
+        while True:
+            if time.time() - start > max_duration:
+                break
+            try:
+                pcm = self.audio_q.get(timeout=0.1)
+            except queue.Empty:
+                if not self.listening[0]:
+                    break
+                continue
+
+            # Downsample 48kHz → 16kHz (take every 3rd sample)
+            arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+            arr_16k = arr[::3]
+            chunks.append(arr_16k)
+
+            rms = float(np.sqrt(np.mean(arr_16k ** 2)))
+
+            if rms > sil_threshold:
+                has_speech  = True
+                sil_count   = 0
+                nospeech_ct = 0
+            elif has_speech:
+                sil_count += 1
+                if sil_count >= sil_needed:
+                    break
+            else:
+                nospeech_ct += 1
+                if nospeech_ct >= nospeech_max:
+                    break
+
+        self.listening[0] = False
+
+        if not chunks:
+            return np.array([], dtype=np.float32)
+
+        audio = np.concatenate(chunks)
+        return np.clip(audio.astype(np.float32), -1.0, 1.0)
+
+    def _transcribe(self, audio: np.ndarray) -> str:
+        if len(audio) < 8000:  # < 0.5s at 16kHz
+            return ""
+        try:
+            segments, _ = self.whisper.transcribe(audio, language="en")
+            return " ".join(s.text for s in segments).strip()
+        except Exception as e:
+            print(f"[stt] transcription error: {e}")
+            return ""
+
+    def _listen(self, retries: int = 2) -> str:
+        """Record + transcribe with retry on silence."""
+        print("\n🎤 Listening...")
+        t0    = time.time()
+        audio = self._record()
+        text  = self._transcribe(audio)
+        self.perf["stt"].append(time.time() - t0)
+
+        if text and len(text.strip()) >= 3:
+            return text.strip()
+
+        for attempt in range(1, retries + 1):
+            print(f"[stt] no speech (attempt {attempt}/{retries}) — asking again...")
+            self._speak("Sorry, I didn't catch that — could you please try again?")
+            t0    = time.time()
+            audio = self._record()
+            text  = self._transcribe(audio)
+            self.perf["stt"].append(time.time() - t0)
+            if text and len(text.strip()) >= 3:
+                return text.strip()
+
+        return ""
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # TTS
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _speak(self, text: str):
+        """Speak sentence by sentence, blocking mic during playback."""
+        if not text or not text.strip():
+            return
+
+        print(f"{self.assistant_name}: {text}")
+        t0 = time.time()
+
+        sentences = re.split(r"(?<=[.!?])\s+", text.strip())
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence or len(sentence.split()) < 2:
+                continue
+            # Estimate duration and block mic
+            est = max(1.5, len(sentence.split()) * 0.42)
+            self._block_mic(est + 1.5)
+            self.tts.speak(sentence)
+            time.sleep(0.05)
+
+        # Wait for TTS queue to finish
+        self.tts.wait_done()
+        # Release mic block
+        self.assistant_speaking_until[0] = 0.0
+        time.sleep(0.3)  # tiny gap for audio to clear Mumble buffer
+
+        self.perf["tts"].append(time.time() - t0)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # LLM
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _generate(self, candidate_text: str) -> str:
+        """Generate next interview question/response."""
+        max_ctx = 6  # last 6 exchanges for context
+        ctx_lines = []
+        for h in self.history[-max_ctx:]:
+            if h.get("assistant"):
+                ctx_lines.append(f"{self.assistant_name}: {h['assistant']}")
+            if h.get("candidate"):
+                ctx_lines.append(f"Candidate: {h['candidate']}")
+        context = "\n".join(ctx_lines)
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    self.persona +
+                    f"\nYou are interviewing for: {self.job_role} role.\n"
+                    "Never use markdown. Speak naturally. One question per response."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    (f"Recent conversation:\n{context}\n\n" if context else "") +
+                    f"Candidate just said: {candidate_text}\n\n" +
+                    f"{self.assistant_name} (one natural follow-up):"
+                ),
+            },
+        ]
+
+        t0 = time.time()
+        try:
+            response = llm_call(
+                messages,
+                stream=False,
+                think=False,
+                max_tokens=self.llm_cfg.get("max_tokens", 150),
+            )
+            # Strip any accidental thinking blocks
+            response = re.sub(r"<think>.*?</think>", "", response, flags=re.DOTALL).strip()
+            # Strip self-attribution prefix if model echoes it
+            response = re.sub(rf"^{self.assistant_name}:\s*", "", response).strip()
+        except Exception as e:
+            print(f"[llm] error: {e}")
+            response = "That's really interesting — could you tell me a bit more about that?"
+
+        self.perf["llm"].append(time.time() - t0)
+        return response
+
+    def _detect_job_role(self, text: str) -> str:
+        """Extract job role from free-text candidate response."""
+        text_lower = text.lower()
+        # Common roles — extend as needed
+        roles = [
+            "software engineer","developer","programmer","data scientist",
+            "data analyst","product manager","designer","nurse","doctor",
+            "teacher","professor","accountant","analyst","manager","intern",
+            "marketing","sales","hr","operations","devops","architect",
+            "frontend","backend","fullstack","full stack","machine learning",
+            "ai engineer","cloud","security",
+        ]
+        for role in roles:
+            if role in text_lower:
+                return role
+        # Fallback: return first few words as-is
+        words = text.strip().split()
+        return " ".join(words[:4]) if words else "general"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # TRANSCRIPT
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _log(self, speaker: str, text: str):
+        self.transcript.append({
+            "speaker": speaker,
+            "text":    text,
+            "time":    datetime.now().isoformat(),
+        })
+
+    def _save_transcript(self):
+        if not self.transcript:
+            return
+        os.makedirs(self.transcripts_dir, exist_ok=True)
+        path = os.path.join(self.transcripts_dir, f"session_{self.session_id}.json")
+        with open(path, "w") as f:
+            json.dump(self.transcript, f, indent=2)
+        print(f"[transcript] saved → {path}")
+
+    def _print_perf(self):
+        print("\n=== Performance ===")
+        for name, times in self.perf.items():
+            if times:
+                avg = sum(times) / len(times)
+                mx  = max(times)
+                print(f"  {name.upper():5s}: avg={avg:.2f}s  max={mx:.2f}s  n={len(times)}")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # MAIN LOOP
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def run(self):
+        print("\n" + "=" * 60)
+        print(f"  🎙️  {self.assistant_name.upper()} — AI Interview Assistant")
+        print("=" * 60)
+        print("  Say 'goodbye', 'done', or 'exit' to end the session")
+        print("  Press Ctrl+C at any time to interrupt and save transcript")
+        print("=" * 60 + "\n")
+
+        # ── Step 1: Ask what role ──────────────────────────────────────────
+        role_q = (
+            f"Hi there! I'm {self.assistant_name}, your AI interview coach. "
+            "Before we begin, could you tell me what position or role "
+            "you'd like to practice interviewing for today?"
+        )
+        self._speak(role_q)
+        self._log(self.assistant_name, role_q)
+
+        role_answer = self._listen()
+        if role_answer:
+            self.job_role = self._detect_job_role(role_answer)
+            print(f"[interview] Detected role: {self.job_role}")
+            self._log("candidate", role_answer)
+        else:
+            self.job_role = "general"
+
+        ack = (
+            f"Excellent! I'll be conducting a mock interview for the "
+            f"{self.job_role} role today. I'll ask you questions just like "
+            "a real interview. Take your time and answer naturally. "
+            "Shall we get started?"
+        )
+        self._speak(ack)
+        self._log(self.assistant_name, ack)
+
+        # Confirm start
+        start_confirm = self._listen()
+        if start_confirm:
+            self._log("candidate", start_confirm)
+
+        # ── Step 2: Opening question ───────────────────────────────────────
+        opening = (
+            f"Great! Let's begin. First, could you tell me a little bit "
+            "about yourself and your background?"
+        )
+        self._speak(opening)
+        self._log(self.assistant_name, opening)
+        self.history.append({"assistant": opening, "candidate": ""})
+
+        # ── Step 3: Unlimited interview loop ──────────────────────────────
+        EXIT_PHRASES = {"goodbye","bye","exit","quit","done","stop","end","that's all","that is all"}
+
+        while True:
+            self.exchange_num += 1
+            print(f"\n[interview] Exchange {self.exchange_num} | role: {self.job_role}")
+
+            candidate_text = self._listen()
+
+            if not candidate_text:
+                nudge = "I didn't catch that — could you take a moment and try again?"
+                self._speak(nudge)
+                self._log(self.assistant_name, nudge)
+                continue
+
+            print(f"You: {candidate_text}")
+            self._log("candidate", candidate_text)
+            self.history[-1]["candidate"] = candidate_text
+
+            # Check for exit
+            if any(phrase in candidate_text.lower() for phrase in EXIT_PHRASES):
+                break
+
+            # Generate next question
+            response = self._generate(candidate_text)
+
+            self._speak(response)
+            self._log(self.assistant_name, response)
+            self.history.append({"assistant": response, "candidate": ""})
+
+        # ── Step 4: Closing ───────────────────────────────────────────────
+        closing = (
+            f"That was a great session! You did really well. "
+            "Keep practicing and you'll do great in your real interview. "
+            "Good luck — I'm rooting for you!"
+        )
+        self._speak(closing)
+        self._log(self.assistant_name, closing)
+
+        self._save_transcript()
+        self._print_perf()
+
+        print("\n" + "=" * 60)
+        print("  ✅ Interview session complete!")
+        print("=" * 60)

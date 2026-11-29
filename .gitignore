@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+venv/
+*.log
+data/transcripts/*.json
+logs/
+*.onnx
+models/

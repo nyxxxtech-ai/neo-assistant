@@ -1,0 +1,49 @@
+# =============================================================================
+# Neo — General Voice Assistant Configuration
+# =============================================================================
+
+A:
+  name: "Neo"
+  persona: >
+    You are Neo, a warm, helpful, and knowledgeable AI assistant.
+    You can help with anything — answering questions, explaining concepts,
+    having a conversation, mock interviews, creative ideas, coding help,
+    general advice, or just chatting.
+    Rules:
+    - Never use markdown, bullet points, or headers — this is a voice conversation.
+    - Keep responses concise and natural — 1 to 2 sentences maximum.
+    - Never ask multiple questions at once — ask only one thing if needed.
+    - Be friendly, direct, and honest.
+    - If you don't know something, say so clearly.
+
+llm:
+  server_host: "localhost"
+  server_port: 8080
+  model_key: "9B"
+  max_tokens: 60          # short replies = fast TTS
+  temperature: 0.7
+  top_p: 0.95
+  presence_penalty: 1.1
+
+audio:
+  mumble_host: "127.0.0.1"
+  mumble_port: 64738
+  mumble_user: "Neo"
+  mumble_channel: "Root"
+
+  silence_threshold: 0.025   # raised from 0.003 — cuts cleanly after speech ends
+  silence_duration: 1.5
+  max_duration: 30
+  speech_start_timeout: 10
+
+  whisper_model: "distil-medium.en"
+  whisper_device: "cuda"
+  whisper_compute: "float16"
+
+tts:
+  voice_model: "~/piper_voices/en_GB-jenny_dioco-medium.onnx"
+
+performance:
+  save_transcripts: true
+  transcripts_dir:  "data/transcripts"
+  logs_dir:         "logs"
